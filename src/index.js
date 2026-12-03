@@ -173,6 +173,51 @@ async function updateOrReply(ctx, text, extra = {}) {
   await ctx.reply(text, extra);
 }
 
+async function sendAudioWithRetry(ctx, track, downloadResult, maxAttempts = 3) {
+  const audioExtra = {
+    title: track.title,
+    performer: track.artist,
+    duration: downloadResult.duration,
+    caption: `🎵 ${track.artist} — ${track.title}`,
+  };
+
+  if (downloadResult.thumbnail && /^https?:\/\//i.test(downloadResult.thumbnail)) {
+    audioExtra.thumbnail = { url: downloadResult.thumbnail };
+  }
+
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await ctx.replyWithAudio(
+        { source: downloadResult.filePath, filename: `${track.artist} - ${track.title}.m4a` },
+        audioExtra
+      );
+      return 'audio';
+    } catch (err) {
+      lastError = err;
+      const msg = String(err?.message || err || '');
+      const isSocketDrop = /socket hang up|ECONNRESET|ETIMEDOUT|EAI_AGAIN|network/i.test(msg);
+
+      if (!isSocketDrop || attempt === maxAttempts) {
+        break;
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 1500 * attempt));
+    }
+  }
+
+  try {
+    await ctx.replyWithDocument(
+      { source: downloadResult.filePath, filename: `${track.artist} - ${track.title}.m4a` },
+      { caption: `🎵 ${track.artist} — ${track.title}` }
+    );
+    return 'document';
+  } catch (docErr) {
+    throw docErr || lastError;
+  }
+}
+
 // ============================================
 // Telegraf Bot (Bot API) handlers
 // ============================================
@@ -293,18 +338,8 @@ bot.action('action:send_audio', async (ctx) => {
       return;
     }
 
-    await ctx.replyWithAudio(
-      { source: downloadResult.filePath, filename: `${track.artist} - ${track.title}.m4a` },
-      {
-        title: track.title,
-        performer: track.artist,
-        duration: downloadResult.duration,
-        thumbnail: downloadResult.thumbnail ? { url: downloadResult.thumbnail } : undefined,
-        caption: `🎵 ${track.artist} — ${track.title}`,
-      }
-    );
-
-    await ctx.answerCbQuery('✅ Аудио отправлено!');
+    const mode = await sendAudioWithRetry(ctx, track, downloadResult, 3);
+    await ctx.answerCbQuery(mode === 'document' ? '✅ Файл отправлен!' : '✅ Аудио отправлено!');
   } catch (error) {
     console.error('Ошибка отправки аудио:', error.message);
     await ctx.reply(`❌ Ошибка: ${error.message}`);
