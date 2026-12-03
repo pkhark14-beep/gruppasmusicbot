@@ -2,6 +2,7 @@
  * Основной файл запуска Telegram бота + юзербота
  * Объединяет Telegraf (Bot API) и GramJS (MTProto) в одном процессе
  */
+import http from 'http';
 import { Telegraf, Markup } from 'telegraf';
 import { TelegramClient } from 'telegram';
 import { StringSession } from 'telegram/sessions/index.js';
@@ -20,6 +21,56 @@ const userStates = new Map();
 let telegramClient = null;
 let coverChannelEntity = null;
 let userbotReady = false;
+let healthServer = null;
+
+function startHealthServer() {
+  if (healthServer) return healthServer;
+
+  const port = Number(process.env.PORT) || 3000;
+  healthServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('OK');
+  });
+
+  healthServer.listen(port, '0.0.0.0', () => {
+    console.log(`🌐 HTTP healthcheck сервер слушает порт ${port}`);
+  });
+
+  healthServer.on('error', (err) => {
+    console.error('⚠️ Ошибка HTTP healthcheck сервера:', err.message);
+  });
+
+  return healthServer;
+}
+
+async function launchBotWithRetry(botInstance, maxRetries = 5, baseDelayMs = 2500) {
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      await botInstance.launch({ dropPendingUpdates: false });
+      console.log('✅ Telegraf бот запущен');
+      return true;
+    } catch (err) {
+      const errCode = err?.code || err?.errno || err?.cause?.code || '';
+      const isNetworkTimeout =
+        ['ETIMEDOUT', 'ECONNRESET', 'EAI_AGAIN', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT'].includes(errCode) ||
+        /ETIMEDOUT|timeout|network|socket hang up/i.test(err?.message || '');
+
+      console.error(
+        `❌ Ошибка запуска бота (попытка ${attempt}/${maxRetries}):`,
+        err?.message || err
+      );
+
+      if (!isNetworkTimeout || attempt === maxRetries) {
+        return false;
+      }
+
+      const delay = baseDelayMs * attempt;
+      console.log(`⏳ Повторная попытка подключения к Telegram Bot API через ${delay} мс...`);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+  return false;
+}
 
 // ============================================
 // Инициализация юзербота (GramJS)
@@ -231,13 +282,14 @@ bot.action('action:send_audio', async (ctx) => {
   const query = `${track.artist} - ${track.title}`;
   const tempFileName = `temp_${Date.now()}_${ctx.from.id}`;
   const tempPath = path.join(config.tempDir, tempFileName);
+  let downloadedFilePath = null;
 
   try {
     const downloadResult = await downloadAudio(query, tempPath);
+    downloadedFilePath = downloadResult.filePath;
 
     if (downloadResult.filesize > config.maxFileSize) {
       await ctx.reply('❌ Файл слишком большой (>49 МБ). Не могу отправить через бота.');
-      cleanupFile(downloadResult.filePath);
       return;
     }
 
@@ -257,6 +309,10 @@ bot.action('action:send_audio', async (ctx) => {
     console.error('Ошибка отправки аудио:', error.message);
     await ctx.reply(`❌ Ошибка: ${error.message}`);
   } finally {
+    if (downloadedFilePath) {
+      cleanupFile(downloadedFilePath);
+    }
+    cleanupFile(`${tempPath}.m4a`);
     cleanupFile(tempPath);
   }
 });
@@ -358,6 +414,7 @@ async function showTrackCard(ctx, track) {
 
 async function main() {
   console.log('🚀 Запуск Telegram Music Bot...');
+  startHealthServer();
 
   const tools = await checkTools();
   if (!tools.ffmpeg || !tools.ytDlp) {
@@ -369,28 +426,27 @@ async function main() {
 
   await initUserbot();
 
-  bot
-    .launch()
-    .then(() => console.log('✅ Telegraf бот запущен'))
-    .catch((err) => console.error('❌ Ошибка запуска бота:', err));
+  const launched = await launchBotWithRetry(bot);
+  if (!launched) {
+    console.error('❌ Не удалось запустить Telegraf бота после нескольких попыток.');
+  }
 
-  process.once('SIGINT', () => {
-    console.log('\n🛑 Получен SIGINT, завершение работы...');
-    bot.stop('SIGINT');
+  const shutdown = (signal) => {
+    console.log(`\n🛑 Получен ${signal}, завершение работы...`);
+    try {
+      bot.stop(signal);
+    } catch {}
     if (telegramClient) {
       telegramClient.disconnect();
     }
-    process.exit(0);
-  });
-
-  process.once('SIGTERM', () => {
-    console.log('\n🛑 Получен SIGTERM, завершение работы...');
-    bot.stop('SIGTERM');
-    if (telegramClient) {
-      telegramClient.disconnect();
+    if (healthServer) {
+      healthServer.close();
     }
     process.exit(0);
-  });
+  };
+
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 main().catch(console.error);
