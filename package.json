@@ -1,0 +1,31 @@
+{
+  "name": "telegram-music-bot",
+  "version": "1.0.0",
+  "description": "Telegram бот с поиском музыки (Deezer) и воспроведением в видеочат через юзербота (GramJS + ffmpeg/yt-dlp)",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "session": "node src/make-session.js"
+  },
+  "dependencies": {
+    "telegraf": "^4.16.3",
+    "telegram": "^2.23.4",
+    "dotenv": "^16.4.5",
+    "axios": "^1.7.7"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "telegram",
+    "bot",
+    "telegraf",
+    "gramjs",
+    "music",
+    "video-chat",
+    "mtproto"
+  ],
+  "author": "",
+  "license": "MIT"
+}
