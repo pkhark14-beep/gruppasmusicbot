@@ -10,6 +10,50 @@ import { config } from './config.js';
 
 const execFileAsync = promisify(execFile);
 
+const COOKIES_PATH = '/etc/secrets/cookies.txt';
+
+/**
+ * Собирает общие флаги для yt-dlp.
+ * @param {boolean} useCookies - Подключать ли cookies.txt (нужен для YouTube)
+ */
+function buildBaseArgs(useCookies = true) {
+  const args = [
+    '--js-runtimes', 'node',
+    '--no-playlist',
+    '--no-warnings',
+  ];
+
+  if (useCookies && fs.existsSync(COOKIES_PATH)) {
+    args.push('--cookies', COOKIES_PATH);
+  }
+
+  return args;
+}
+
+/**
+ * Выполняет yt-dlp по запросу с автоматическим фолбэком на SoundCloud,
+ * если YouTube с сервера хостинга заблокировал запрос.
+ */
+async function runWithFallback(query, buildCommandArgs, timeout = 30000, maxBuffer = 1024 * 1024) {
+  const ytQuery = query.startsWith('ytsearch') || query.startsWith('scsearch') || query.startsWith('http')
+    ? query
+    : `ytsearch1:${query}`;
+
+  try {
+    const ytArgs = buildCommandArgs(ytQuery, true);
+    return await execFileAsync(config.ytDlpPath, ytArgs, { timeout, maxBuffer });
+  } catch (ytError) {
+    if (query.startsWith('http') || query.startsWith('scsearch')) {
+      throw ytError;
+    }
+
+    console.warn('⚠️ YouTube не вернул поток, пробую резервный источник (SoundCloud)...');
+    const scQuery = `scsearch1:${query}`;
+    const scArgs = buildCommandArgs(scQuery, false);
+    return await execFileAsync(config.ytDlpPath, scArgs, { timeout, maxBuffer });
+  }
+}
+
 /**
  * Проверяет доступность ffmpeg и yt-dlp в системе
  * @returns {Promise<Object>} Результат проверки { ffmpeg: boolean, ytDlp: boolean, errors: string[] }
@@ -19,7 +63,6 @@ export async function checkTools() {
   let ffmpeg = false;
   let ytDlp = false;
 
-  // Проверка ffmpeg
   try {
     await execFileAsync(config.ffmpegPath, ['-version'], { timeout: 5000 });
     ffmpeg = true;
@@ -29,7 +72,6 @@ export async function checkTools() {
     console.error('✗ ffmpeg не найден:', error.message);
   }
 
-  // Проверка yt-dlp
   try {
     await execFileAsync(config.ytDlpPath, ['--version'], { timeout: 5000 });
     ytDlp = true;
@@ -49,34 +91,47 @@ export async function checkTools() {
  */
 export async function getAudioStreamUrl(query) {
   try {
-    // yt-dlp с параметрами для получения прямой ссылки на лучший аудио формат
-    const args = [
-      '--no-download',
-      '--get-url',
-      '--get-title',
-      '--get-duration',
-      '--get-thumbnail',
-      '--format', 'bestaudio[ext=m4a]/bestaudio/best',
-      '--no-playlist',
-      `ytsearch1:"${query}"`,
-    ];
+    const { stdout } = await runWithFallback(
+      query,
+      (target, useCookies) => [
+        ...buildBaseArgs(useCookies),
+        '--no-download',
+        '--get-url',
+        '--get-title',
+        '--get-duration',
+        '--get-thumbnail',
+        '--format', 'bestaudio[ext=m4a]/bestaudio/best',
+        target,
+      ],
+      30000,
+      1024 * 1024
+    );
 
-    const { stdout } = await execFileAsync(config.ytDlpPath, args, {
-      timeout: 30000,
-      maxBuffer: 1024 * 1024
-    });
+    const lines = stdout.trim().split('\n').map(l => l.trim()).filter(Boolean);
 
-    const lines = stdout.trim().split('\n').filter(l => l.trim());
-
-    if (lines.length < 4) {
+    if (lines.length < 2) {
       throw new Error('Не удалось получить данные от yt-dlp');
     }
 
+    const urlLine = lines.find(l => l.startsWith('http://') || l.startsWith('https://'));
+    if (!urlLine) {
+      throw new Error('В выводе yt-dlp отсутствует ссылка на поток');
+    }
+
+    const otherLines = lines.filter(l => l !== urlLine);
+    const title = otherLines[0] || query;
+    const durationRaw = otherLines[1] || '0';
+    const thumbnailLine = otherLines.find(l => l.startsWith('http') && l !== urlLine) || '';
+
+    const duration = /^\d+$/.test(durationRaw)
+      ? parseInt(durationRaw, 10)
+      : durationRaw.split(':').reduce((acc, part) => acc * 60 + (parseInt(part, 10) || 0), 0);
+
     return {
-      url: lines[0].trim(),
-      title: lines[1].trim(),
-      duration: parseInt(lines[2].trim(), 10) || 0,
-      thumbnail: lines[3].trim(),
+      url: urlLine,
+      title,
+      duration,
+      thumbnail: thumbnailLine,
       format: 'm4a',
     };
   } catch (error) {
@@ -92,59 +147,48 @@ export async function getAudioStreamUrl(query) {
  * @returns {Promise<Object>} { filePath, title, duration, thumbnail, filesize }
  */
 export async function downloadAudio(query, outputPath) {
-  // Создаем временную папку если не существует
   const tempDir = path.dirname(outputPath);
   if (!fs.existsSync(tempDir)) {
     fs.mkdirSync(tempDir, { recursive: true });
   }
 
   try {
-    const args = [
-      '--extract-audio',
-      '--audio-format', 'm4a',
-      '--audio-quality', '0', // лучшее качество
-      '--output', `${outputPath}.%(ext)s`,
-      '--no-playlist',
-      '--embed-thumbnail',
-      '--add-metadata',
-      `ytsearch1:"${query}"`,
-    ];
+    await runWithFallback(
+      query,
+      (target, useCookies) => [
+        ...buildBaseArgs(useCookies),
+        '--extract-audio',
+        '--audio-format', 'm4a',
+        '--audio-quality', '0',
+        '--output', `${outputPath}.%(ext)s`,
+        '--embed-thumbnail',
+        '--add-metadata',
+        target,
+      ],
+      120000,
+      1024 * 1024
+    );
 
-    const { stdout } = await execFileAsync(config.ytDlpPath, args, {
-      timeout: 120000,
-      maxBuffer: 1024 * 1024
-    });
+    const expectedPath = `${outputPath}.m4a`;
+    let actualPath = expectedPath;
 
-    // Ищем созданный файл
-    const finalPath = `${outputPath}.m4a`;
-    if (!fs.existsSync(finalPath)) {
-      // Пробуем найти файл с любым расширением
+    if (!fs.existsSync(actualPath)) {
       const files = fs.readdirSync(tempDir);
       const audioFile = files.find(f => f.startsWith(path.basename(outputPath)));
-      if (audioFile) {
-        return finalPath; // вернем ожидаемый путь
+      if (!audioFile) {
+        throw new Error('Файл не был создан после скачивания');
       }
-      throw new Error('Файл не был создан после скачивания');
+      actualPath = path.join(tempDir, audioFile);
     }
 
-    const stats = fs.statSync(finalPath);
-
-    // Получаем метаданные
-    const infoArgs = [
-      '--no-download',
-      '--get-title',
-      '--get-duration',
-      '--get-thumbnail',
-      `ytsearch1:"${query}"`,
-    ];
-    const { stdout: infoOut } = await execFileAsync(config.ytDlpPath, infoArgs, { timeout: 15000 });
-    const infoLines = infoOut.trim().split('\n').filter(l => l.trim());
+    const stats = fs.statSync(actualPath);
+    const duration = await getAudioDuration(actualPath);
 
     return {
-      filePath: finalPath,
-      title: infoLines[0]?.trim() || 'Unknown',
-      duration: parseInt(infoLines[1]?.trim() || '0', 10),
-      thumbnail: infoLines[2]?.trim() || '',
+      filePath: actualPath,
+      title: path.basename(query),
+      duration,
+      thumbnail: '',
       filesize: stats.size,
     };
   } catch (error) {
