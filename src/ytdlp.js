@@ -42,9 +42,9 @@ function hasValidCookiesFile() {
 }
 
 /**
- * Собирает общие флаги для yt-dlp.
+ * Собирает флаги yt-dlp для прямых URL или работы через прокси.
  */
-function buildBaseArgs({ useCookies = false, isSoundCloud = false, clientHint = '' } = {}) {
+function buildDirectArgs(url) {
   const args = [
     '--js-runtimes', 'node',
     '--no-playlist',
@@ -57,102 +57,20 @@ function buildBaseArgs({ useCookies = false, isSoundCloud = false, clientHint = 
     args.push('--proxy', proxy);
   }
 
-  if (useCookies && hasValidCookiesFile()) {
+  if (hasValidCookiesFile() && (url.includes('youtube.com') || url.includes('youtu.be'))) {
     args.push('--cookies', COOKIES_PATH);
-  }
-
-  if (clientHint) {
-    args.push('--extractor-args', clientHint);
-  }
-
-  if (isSoundCloud) {
-    args.push('--referer', 'https://soundcloud.com/');
-    args.push('--add-header', 'Accept-Language:ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7');
   }
 
   return args;
 }
 
 /**
- * Формирует список кандидатов запросов по приоритету.
- */
-function buildSearchCandidates(query) {
-  const trimmed = query.trim();
-
-  if (
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('ytsearch') ||
-    trimmed.startsWith('ytmsearch') ||
-    trimmed.startsWith('scsearch')
-  ) {
-    const isSc = trimmed.startsWith('scsearch') || trimmed.includes('soundcloud.com');
-    const isYt =
-      trimmed.startsWith('ytsearch') ||
-      trimmed.startsWith('ytmsearch') ||
-      trimmed.includes('youtube.com') ||
-      trimmed.includes('youtu.be');
-
-    return [
-      {
-        target: trimmed,
-        useCookies: isYt && hasValidCookiesFile(),
-        isSoundCloud: isSc,
-        clientHint: isYt ? 'youtube:player_client=web_safari,android,tv' : '',
-      },
-    ];
-  }
-
-  const candidates = [];
-  const hasCookies = hasValidCookiesFile();
-
-  if (hasCookies) {
-    candidates.push({
-      target: `ytmsearch1:${trimmed}`,
-      useCookies: true,
-      isSoundCloud: false,
-      clientHint: 'youtube:player_client=web_safari,android',
-    });
-    candidates.push({
-      target: `ytsearch1:${trimmed}`,
-      useCookies: true,
-      isSoundCloud: false,
-      clientHint: 'youtube:player_client=web_safari,android,tv',
-    });
-  }
-
-  candidates.push({
-    target: `ytmsearch1:${trimmed}`,
-    useCookies: false,
-    isSoundCloud: false,
-    clientHint: 'youtube:player_client=android,web_safari',
-  });
-
-  candidates.push({
-    target: `ytsearch1:${trimmed}`,
-    useCookies: false,
-    isSoundCloud: false,
-    clientHint: 'youtube:player_client=android,tv',
-  });
-
-  candidates.push({
-    target: `scsearch1:${trimmed}`,
-    useCookies: false,
-    isSoundCloud: true,
-    clientHint: '',
-  });
-
-  return candidates;
-}
-
-/**
- * Резервный поиск трека и аудиопотока через открытые API/каталоги,
- * если yt-dlp на IP сервера не смог пройти защиту YouTube/SoundCloud.
+ * Поиск трека и аудиопотока через резервные источники (Piped API и iTunes Search API).
  */
 async function searchFallbackAudio(query) {
   const encodedQuery = encodeURIComponent(query.trim());
 
-  // 1. Поиск трека через Piped API (прокси-инстансы YouTube)
+  // 1. Piped API
   for (const baseUrl of PUBLIC_PIPED_INSTANCES) {
     try {
       const controller = new AbortController();
@@ -174,10 +92,11 @@ async function searchFallbackAudio(query) {
 
       if (!firstItem?.url) continue;
 
-      const videoIdMatch = firstItem.url.match(/[?&]v=([^&]+)|\/vi\/([^/]+)|\/watch\?v=([^&]+)/) ||
+      const videoIdMatch =
+        firstItem.url.match(/[?&]v=([^&]+)|\/vi\/([^/]+)|\/watch\?v=([^&]+)/) ||
         firstItem.url.match(/\/([a-zA-Z0-9_-]{11})(?:\?|$)/);
       const videoId = videoIdMatch
-        ? videoIdMatch[1] || videoIdMatch[2] || videoIdMatch[3] || videoIdMatch[1]
+        ? videoIdMatch[1] || videoIdMatch[2] || videoIdMatch[3]
         : null;
 
       if (!videoId) continue;
@@ -213,7 +132,7 @@ async function searchFallbackAudio(query) {
     }
   }
 
-  // 2. Резервный поиск аудиопревью через iTunes Search API (работает без ключей)
+  // 2. iTunes Search API (превью-аудио)
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
@@ -241,14 +160,14 @@ async function searchFallbackAudio(query) {
       }
     }
   } catch {
-    // Ничего не нашли в резерве
+    // Резерв не нашёл трек
   }
 
   return null;
 }
 
 /**
- * Скачивает файл по прямой ссылке и при необходимости перегоняет в .m4a через ffmpeg.
+ * Скачивает файл по прямой ссылке и конвертирует в .m4a через ffmpeg.
  */
 async function downloadFromDirectUrl(streamUrl, outputPath) {
   const rawPath = `${outputPath}.raw`;
@@ -290,32 +209,9 @@ async function downloadFromDirectUrl(streamUrl, outputPath) {
     cleanupFile(rawPath);
     return finalM4aPath;
   } catch {
-    const fallbackAudioPath = `${outputPath}.m4a`;
-    fs.renameSync(rawPath, fallbackAudioPath);
-    return fallbackAudioPath;
+    fs.renameSync(rawPath, finalM4aPath);
+    return finalM4aPath;
   }
-}
-
-/**
- * Выполняет команду yt-dlp по списку кандидатов до первого успешного результата.
- */
-async function runAcrossCandidates(query, buildCommandArgs, timeout = 30000, maxBuffer = 2 * 1024 * 1024) {
-  const candidates = buildSearchCandidates(query);
-  let lastError = null;
-
-  for (const candidate of candidates) {
-    try {
-      const args = buildCommandArgs(candidate);
-      return await execFileAsync(config.ytDlpPath, args, { timeout, maxBuffer });
-    } catch (error) {
-      lastError = error;
-      console.warn(
-        `⚠️ Попытка не удалась (${candidate.target}, cookies=${candidate.useCookies}): ${error.message.split('\n')[0]}`
-      );
-    }
-  }
-
-  throw lastError || new Error(`Не удалось выполнить yt-dlp для "${query}"`);
 }
 
 /**
@@ -358,63 +254,64 @@ export async function checkTools() {
 }
 
 /**
- * Получает прямую ссылку на аудиопоток через yt-dlp (или резервный источник)
+ * Получает прямую ссылку на аудиопоток (для URL через yt-dlp при прокси, иначе через резерв)
  */
 export async function getAudioStreamUrl(query) {
-  try {
-    const { stdout } = await runAcrossCandidates(
-      query,
-      (candidate) => [
-        ...buildBaseArgs(candidate),
-        '--no-download',
-        '--get-url',
-        '--get-title',
-        '--get-duration',
-        '--get-thumbnail',
-        '--format', 'bestaudio[ext=m4a]/bestaudio/best',
-        candidate.target,
-      ],
-      30000,
-      2 * 1024 * 1024
-    );
+  const trimmed = query.trim();
+  const isDirectUrl = trimmed.startsWith('http://') || trimmed.startsWith('https://');
 
-    const lines = stdout.trim().split('\n').map((l) => l.trim()).filter(Boolean);
-    const urlLine = lines.find((l) => l.startsWith('http://') || l.startsWith('https://'));
+  if (isDirectUrl && getProxyUrl()) {
+    try {
+      const { stdout } = await execFileAsync(
+        config.ytDlpPath,
+        [
+          ...buildDirectArgs(trimmed),
+          '--no-download',
+          '--get-url',
+          '--get-title',
+          '--get-duration',
+          '--get-thumbnail',
+          '--format', 'bestaudio[ext=m4a]/bestaudio/best',
+          trimmed,
+        ],
+        { timeout: 30000, maxBuffer: 2 * 1024 * 1024 }
+      );
 
-    if (!urlLine) {
-      throw new Error('В выводе yt-dlp отсутствует ссылка на поток');
+      const lines = stdout.trim().split('\n').map((l) => l.trim()).filter(Boolean);
+      const urlLine = lines.find((l) => l.startsWith('http://') || l.startsWith('https://'));
+
+      if (urlLine) {
+        const otherLines = lines.filter((l) => l !== urlLine);
+        const title = otherLines[0] || query;
+        const durationRaw = otherLines[1] || '0';
+        const thumbnailLine = otherLines.find((l) => l.startsWith('http') && l !== urlLine) || '';
+        const duration = /^\d+$/.test(durationRaw)
+          ? parseInt(durationRaw, 10)
+          : durationRaw.split(':').reduce((acc, part) => acc * 60 + (parseInt(part, 10) || 0), 0);
+
+        return {
+          url: urlLine,
+          title,
+          duration,
+          thumbnail: thumbnailLine,
+          format: 'm4a',
+        };
+      }
+    } catch {
+      // Переходим к резервному источнику
     }
-
-    const otherLines = lines.filter((l) => l !== urlLine);
-    const title = otherLines[0] || query;
-    const durationRaw = otherLines[1] || '0';
-    const thumbnailLine = otherLines.find((l) => l.startsWith('http') && l !== urlLine) || '';
-
-    const duration = /^\d+$/.test(durationRaw)
-      ? parseInt(durationRaw, 10)
-      : durationRaw.split(':').reduce((acc, part) => acc * 60 + (parseInt(part, 10) || 0), 0);
-
-    return {
-      url: urlLine,
-      title,
-      duration,
-      thumbnail: thumbnailLine,
-      format: 'm4a',
-    };
-  } catch (ytError) {
-    const fallback = await searchFallbackAudio(query);
-    if (fallback?.url) {
-      console.log(`ℹ️ Использован резервный источник потока для "${query}": ${fallback.title}`);
-      return fallback;
-    }
-
-    console.error('Ошибка получения аудиопотока:', ytError.message);
-    throw new Error(`Не удалось найти аудио для "${query}": ${ytError.message}`);
   }
+
+  const fallback = await searchFallbackAudio(trimmed);
+  if (fallback?.url) {
+    return fallback;
+  }
+
+  throw new Error(`Не удалось найти аудио для "${query}" через доступные источники`);
 }
 
 /**
- * Скачивает аудиофайл во временную папку через yt-dlp (или резервный поток + ffmpeg)
+ * Скачивает аудиофайл во временную папку
  */
 export async function downloadAudio(query, outputPath) {
   const tempDir = path.dirname(outputPath);
@@ -422,70 +319,70 @@ export async function downloadAudio(query, outputPath) {
     fs.mkdirSync(tempDir, { recursive: true });
   }
 
-  try {
-    await runAcrossCandidates(
-      query,
-      (candidate) => [
-        ...buildBaseArgs(candidate),
-        '--extract-audio',
-        '--audio-format', 'm4a',
-        '--audio-quality', '0',
-        '--output', `${outputPath}.%(ext)s`,
-        '--embed-thumbnail',
-        '--add-metadata',
-        candidate.target,
-      ],
-      120000,
-      2 * 1024 * 1024
-    );
+  const trimmed = query.trim();
+  const isDirectUrl = trimmed.startsWith('http://') || trimmed.startsWith('https://');
 
-    const expectedPath = `${outputPath}.m4a`;
-    let actualPath = expectedPath;
+  if (isDirectUrl && getProxyUrl()) {
+    try {
+      await execFileAsync(
+        config.ytDlpPath,
+        [
+          ...buildDirectArgs(trimmed),
+          '--extract-audio',
+          '--audio-format', 'm4a',
+          '--audio-quality', '0',
+          '--output', `${outputPath}.%(ext)s`,
+          '--embed-thumbnail',
+          '--add-metadata',
+          trimmed,
+        ],
+        { timeout: 120000, maxBuffer: 2 * 1024 * 1024 }
+      );
 
-    if (!fs.existsSync(actualPath)) {
-      const files = fs.readdirSync(tempDir);
-      const baseName = path.basename(outputPath);
-      const audioFile = files.find((f) => f.startsWith(baseName));
-      if (!audioFile) {
-        throw new Error('Файл не был создан после скачивания');
+      const expectedPath = `${outputPath}.m4a`;
+      let actualPath = expectedPath;
+
+      if (!fs.existsSync(actualPath)) {
+        const files = fs.readdirSync(tempDir);
+        const baseName = path.basename(outputPath);
+        const audioFile = files.find((f) => f.startsWith(baseName));
+        if (!audioFile) {
+          throw new Error('Файл не был создан после скачивания');
+        }
+        actualPath = path.join(tempDir, audioFile);
       }
-      actualPath = path.join(tempDir, audioFile);
-    }
 
+      const stats = fs.statSync(actualPath);
+      const duration = await getAudioDuration(actualPath);
+
+      return {
+        filePath: actualPath,
+        title: query,
+        duration,
+        thumbnail: '',
+        filesize: stats.size,
+      };
+    } catch {
+      // Пробуем через резервный источник
+    }
+  }
+
+  const fallback = await searchFallbackAudio(trimmed);
+  if (fallback?.url) {
+    const actualPath = await downloadFromDirectUrl(fallback.url, outputPath);
     const stats = fs.statSync(actualPath);
     const duration = await getAudioDuration(actualPath);
 
     return {
       filePath: actualPath,
-      title: query,
+      title: fallback.title || query,
       duration,
-      thumbnail: '',
+      thumbnail: fallback.thumbnail || '',
       filesize: stats.size,
     };
-  } catch (ytError) {
-    const fallback = await searchFallbackAudio(query);
-    if (fallback?.url) {
-      try {
-        console.log(`ℹ️ Скачиваю через резервный источник для "${query}": ${fallback.title}`);
-        const actualPath = await downloadFromDirectUrl(fallback.url, outputPath);
-        const stats = fs.statSync(actualPath);
-        const duration = await getAudioDuration(actualPath);
-
-        return {
-          filePath: actualPath,
-          title: fallback.title || query,
-          duration,
-          thumbnail: fallback.thumbnail || '',
-          filesize: stats.size,
-        };
-      } catch (fallbackError) {
-        console.warn('⚠️ Резервное скачивание тоже не удалось:', fallbackError.message);
-      }
-    }
-
-    console.error('Ошибка скачивания аудио:', ytError.message);
-    throw new Error(`Не удалось скачать "${query}": ${ytError.message}`);
   }
+
+  throw new Error(`Не удалось скачать "${query}" — доступные источники не вернули поток`);
 }
 
 /**
